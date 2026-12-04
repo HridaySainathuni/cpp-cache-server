@@ -4,10 +4,13 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "hash_map.h"
+#include "lfu_cache.h"
 #include "lru_cache.h"
+#include "striped_cache.h"
 
 namespace {
 
@@ -115,6 +118,195 @@ void test_hash_map_growth() {
     check(map.size() == 100, "hash map: size is 100 after growth");
 }
 
+void test_lfu_evicts_least_frequently_used() {
+    LfuCache cache(2);
+    cache.put("a", "1");
+    cache.put("b", "2");
+    cache.get("a");
+    cache.get("a");  // a used 3 times, b used once.
+    cache.put("c", "3");
+    check(!cache.contains("b"), "lfu: least frequently used entry evicted");
+    check(cache.contains("a"), "lfu: frequently used entry kept (a)");
+    check(cache.contains("c"), "lfu: new entry kept (c)");
+    check(cache.size() == 2, "lfu: size stays at capacity");
+}
+
+void test_lfu_get_bumps_frequency() {
+    LfuCache cache(2);
+    cache.put("a", "1");
+    cache.put("b", "2");
+    cache.get("b");  // b used twice, a once; a is now the victim.
+    cache.put("c", "3");
+    check(!cache.contains("a"), "lfu: untouched entry evicted after a get");
+    check(cache.contains("b"), "lfu: entry protected by a get is kept");
+}
+
+void test_lfu_put_of_existing_key_counts_as_use() {
+    LfuCache cache(2);
+    cache.put("a", "1");
+    cache.put("b", "2");
+    cache.put("a", "10");  // Updating a counts as a use of a.
+    cache.put("c", "3");
+    check(!cache.contains("b"),
+          "lfu: update counts as a use, so b is evicted");
+    check(cache.get("a") == std::optional<std::string>("10"),
+          "lfu: updated value is kept");
+}
+
+void test_lfu_tie_breaks_by_recency() {
+    LfuCache cache(2);
+    cache.put("a", "1");
+    cache.put("b", "2");  // Both used once; a is the older of the two.
+    cache.put("c", "3");
+    check(!cache.contains("a"),
+          "lfu: tied frequencies evict the least recently used");
+    check(cache.contains("b"), "lfu: tied frequencies keep the newer entry");
+}
+
+void test_striped_parallel_puts_and_gets() {
+    constexpr int kThreads = 8;
+    constexpr int kKeysPerThread = 1000;
+    // Capacity is twice the key count: capacity is split per stripe, and
+    // the hash spreads keys unevenly, so a stripe can fill and evict while
+    // other stripes still have room. The headroom keeps every stripe below
+    // its share, so no entry is evicted and the test checks the locking,
+    // not the eviction.
+    StripedCache cache(2 * kThreads * kKeysPerThread);
+
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < kKeysPerThread; ++i) {
+                const std::string key =
+                    "t" + std::to_string(t) + "-" + std::to_string(i);
+                cache.put(key, "v" + std::to_string(i));
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    bool all_present = true;
+    for (int t = 0; t < kThreads; ++t) {
+        for (int i = 0; i < kKeysPerThread; ++i) {
+            const std::string key =
+                "t" + std::to_string(t) + "-" + std::to_string(i);
+            if (cache.get(key) !=
+                std::optional<std::string>("v" + std::to_string(i))) {
+                all_present = false;
+            }
+        }
+    }
+    check(all_present,
+          "striped: parallel puts from 8 threads lose no entries");
+    check(cache.size() == static_cast<std::size_t>(kThreads * kKeysPerThread),
+          "striped: size is exact after parallel puts");
+
+    // Concurrent gets of the same keys from every thread.
+    std::vector<std::thread> readers;
+    std::vector<bool> ok(kThreads, true);
+    for (int t = 0; t < kThreads; ++t) {
+        readers.emplace_back([&, t] {
+            for (int i = 0; i < kKeysPerThread; ++i) {
+                const std::string key =
+                    "t" + std::to_string(t) + "-" + std::to_string(i);
+                if (cache.get(key) !=
+                    std::optional<std::string>("v" + std::to_string(i))) {
+                    ok[t] = false;
+                }
+            }
+        });
+    }
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    bool all_ok = true;
+    for (bool value : ok) {
+        all_ok = all_ok && value;
+    }
+    check(all_ok, "striped: concurrent gets return the right values");
+}
+
+void test_striped_matches_single_threaded_lru() {
+    // A fixed operation sequence, applied to both a one-stripe striped
+    // cache and a plain LRU cache. With one stripe the eviction order is
+    // identical, so every result must match exactly.
+    const std::vector<std::pair<std::string, std::string>> ops = {
+        {"a", "1"}, {"b", "2"}, {"c", "3"}, {"a", "10"},
+        {"d", "4"}, {"b", "20"}, {"e", "5"}, {"c", "30"},
+    };
+    StripedCache striped(3, StripedCache::Policy::Lru, 1);
+    LruCache plain(3);
+    bool matches = true;
+    for (const auto& [key, value] : ops) {
+        striped.put(key, value);
+        plain.put(key, value);
+        for (const std::string& probe : {"a", "b", "c", "d", "e"}) {
+            if (striped.get(probe) != plain.get(probe)) {
+                matches = false;
+            }
+        }
+        if (striped.size() != plain.size()) {
+            matches = false;
+        }
+    }
+    check(matches,
+          "striped: one stripe returns the same results as the plain LRU");
+
+    // With 16 stripes and a capacity big enough that nothing evicts, the
+    // striped cache must also agree with the plain cache on every get.
+    StripedCache wide(100, StripedCache::Policy::Lru, 16);
+    LruCache plain_wide(100);
+    for (const auto& [key, value] : ops) {
+        wide.put(key, value);
+        plain_wide.put(key, value);
+    }
+    bool wide_matches = true;
+    for (const std::string& probe : {"a", "b", "c", "d", "e"}) {
+        if (wide.get(probe) != plain_wide.get(probe)) {
+            wide_matches = false;
+        }
+    }
+    check(wide_matches,
+          "striped: 16 stripes match plain LRU when nothing evicts");
+}
+
+void test_striped_lfu_policy() {
+    // One stripe so the LFU eviction order is fully determined.
+    StripedCache cache(2, StripedCache::Policy::Lfu, 1);
+    cache.put("a", "1");
+    cache.put("b", "2");
+    cache.get("a");
+    cache.get("a");  // a is the frequently used entry.
+    cache.put("c", "3");
+    check(!cache.contains("b"),
+          "striped lfu: least frequently used entry evicted");
+    check(cache.contains("a"), "striped lfu: frequently used entry kept");
+}
+
+void test_striped_capacity_is_exact() {
+    // With one stripe the whole capacity sits in that stripe, so all 100
+    // keys fit exactly.
+    StripedCache single(100, StripedCache::Policy::Lru, 1);
+    for (int i = 0; i < 100; ++i) {
+        single.put("key" + std::to_string(i), "v");
+    }
+    check(single.size() == 100,
+          "striped: one stripe holds the full capacity");
+    check(single.capacity() == 100, "striped: reported capacity is exact");
+
+    // With 16 stripes the split is per stripe, so a stripe can fill and
+    // evict while other stripes have room. The hard guarantee is that the
+    // cache never holds more than its total capacity.
+    StripedCache cache(100, StripedCache::Policy::Lru, 16);
+    for (int i = 0; i < 200; ++i) {
+        cache.put("key" + std::to_string(i), "v");
+    }
+    check(cache.size() <= 100,
+          "striped: size never exceeds total capacity");
+}
+
 }  // namespace
 
 int main() {
@@ -124,6 +316,14 @@ int main() {
     test_update_does_not_evict();
     test_hash_map_collisions();
     test_hash_map_growth();
+    test_lfu_evicts_least_frequently_used();
+    test_lfu_get_bumps_frequency();
+    test_lfu_put_of_existing_key_counts_as_use();
+    test_lfu_tie_breaks_by_recency();
+    test_striped_parallel_puts_and_gets();
+    test_striped_matches_single_threaded_lru();
+    test_striped_lfu_policy();
+    test_striped_capacity_is_exact();
 
     if (failures == 0) {
         std::cout << "All tests passed.\n";
