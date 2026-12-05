@@ -12,17 +12,18 @@
 #include <string>
 #include <utility>
 
+#include "cache.h"
 #include "hash_map.h"
 
-class LruCache {
+class LruCache : public Cache {
 public:
     explicit LruCache(std::size_t capacity) : capacity_(capacity) {}
 
-    std::size_t capacity() const { return capacity_; }
-    std::size_t size() const { return order_.size(); }
+    std::size_t capacity() const override { return capacity_; }
+    std::size_t size() const override { return order_.size(); }
     bool empty() const { return order_.empty(); }
 
-    std::optional<std::string> get(const std::string& key) {
+    std::optional<std::string> get(const std::string& key) override {
         auto entry = index_.get(key);
         if (!entry.has_value()) {
             return std::nullopt;
@@ -32,7 +33,7 @@ public:
         return (*entry)->second;
     }
 
-    void put(const std::string& key, const std::string& value) {
+    void put(const std::string& key, const std::string& value) override {
         auto entry = index_.get(key);
         if (entry.has_value()) {
             // Updating an existing key refreshes its value and its recency,
@@ -54,7 +55,7 @@ public:
         index_.put(key, order_.begin());
     }
 
-    bool contains(const std::string& key) const {
+    bool contains(const std::string& key) const override {
         return index_.contains(key);
     }
 
